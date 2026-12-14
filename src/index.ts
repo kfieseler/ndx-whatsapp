@@ -32,7 +32,7 @@ const MAX_IMAGE_BYTES = 4_500_000;
 // One-time photo catch-up for messages stored before photo saving existed.
 const BACKFILL_VERSION = 2; // 1 ran against the old bridge and did nothing
 // The bridge image this Worker expects (bridge/main.go bridgeVersion).
-const BRIDGE_VERSION = 3;
+const BRIDGE_VERSION = 4;
 const RESTART_COOLDOWN_MS = 30 * 60_000;
 const BACKFILL_DAYS = 14;
 const BACKFILL_COUNT = 100;
@@ -100,7 +100,7 @@ type BufferedMsg = {
 	media_type?: string;
 };
 
-type SendArgs = { group?: string; text?: string; reply_to?: string; image_base64?: string };
+type SendArgs = { group?: string; text?: string; reply_to?: string; image_base64?: string; dry_run?: boolean };
 
 // ───────────────────────── Bridge Durable Object ─────────────────────────
 
@@ -214,6 +214,22 @@ export class Bridge extends DurableObject<Env> {
 		reply?: { id: string; sender: string; text: string },
 		imageB64?: string,
 	): Promise<{ id: string; ts: number }> {
+		return (await this.sendRaw(chatJid, text, reply, imageB64, false)) as { id: string; ts: number };
+	}
+
+	/** Uploads a picture to WhatsApp without sending it anywhere, and reports what the media servers answered. */
+	async testUpload(imageB64: string): Promise<string> {
+		const res = (await this.sendRaw("0@g.us", "", undefined, imageB64, true)) as { ok: boolean; report: string };
+		return `${res.ok ? "Upload worked" : "Upload failed"}. Nothing was sent. ${res.report}`;
+	}
+
+	private async sendRaw(
+		chatJid: string,
+		text: string,
+		reply: { id: string; sender: string; text: string } | undefined,
+		imageB64: string | undefined,
+		dryRun: boolean,
+	): Promise<{ id: string; ts: number } | { ok: boolean; report: string }> {
 		const now = Date.now();
 		const log = ((await this.ctx.storage.get<number[]>("sendLog")) ?? []).filter((t) => now - t < 3600_000);
 		if (log.length >= SEND_MAX_PER_HOUR) throw new Error(`Send limit reached (${SEND_MAX_PER_HOUR} per hour). Try again later.`);
@@ -223,11 +239,11 @@ export class Bridge extends DurableObject<Env> {
 		if (imageB64) {
 			// An older bridge would drop the picture and post only the caption.
 			const status = await this.call<BridgeStatus>("/status");
-			if ((status.version ?? 1) < SEND_IMAGE_VERSION) {
+			if ((status.version ?? 1) < (dryRun ? BRIDGE_VERSION : SEND_IMAGE_VERSION)) {
 				throw new Error("The WhatsApp link is still updating and can't send pictures yet. Try again in a few minutes.");
 			}
 		}
-		const res = await this.call<{ ok: boolean; id: string; ts: number }>("/send", {
+		const res = await this.call<{ ok: boolean; id: string; ts: number; report?: string }>("/send", {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({
@@ -237,10 +253,12 @@ export class Bridge extends DurableObject<Env> {
 				reply_to_sender: reply?.sender,
 				reply_to_text: reply?.text,
 				image_b64: imageB64,
+				dry_run: dryRun || undefined,
 			}),
 		});
 		log.push(Date.now());
 		await this.ctx.storage.put("sendLog", log);
+		if (dryRun) return { ok: res.ok, report: res.report ?? "" };
 		await this.ensureSchema();
 		await this.flush(); // put the sent message in D1 right away
 		return { id: res.id, ts: res.ts };
@@ -597,6 +615,7 @@ const TOOLS = [
 				text: { type: "string", description: "The exact message to send, or the caption when a picture is sent. Max 2,000 characters. Required unless image_base64 is given." },
 				reply_to: { type: "string", description: "Optional: id of the message to quote-reply to (shown after #)." },
 				image_base64: { type: "string", description: "Optional: one JPEG or PNG picture to send, base64 encoded (a data: URL is accepted). Max 4 MB." },
+				dry_run: { type: "boolean", description: "Optional, for testing: with image_base64, upload the picture to WhatsApp and report the result, but send nothing to any group." },
 			},
 			required: ["group"],
 		},
@@ -693,6 +712,10 @@ async function callTool(name: string, args: any, env: Env, bridge: DurableObject
 				if (!/^[A-Za-z0-9+/]+={0,2}$/.test(image)) return "Picture not sent: image_base64 is not base64 JPEG or PNG data.";
 				const bytes = Math.floor((image.length * 3) / 4);
 				if (bytes > SEND_MAX_IMAGE_BYTES) return `Picture is too large (${bytes} bytes, max ${SEND_MAX_IMAGE_BYTES}).`;
+			}
+			if (a.dry_run === true) {
+				if (!image) return "A test upload needs image_base64.";
+				return await bridge.testUpload(image);
 			}
 			if (!text && !image) return "Nothing to send: text is empty.";
 			if (text.length > SEND_MAX_CHARS) return `Message is too long (${text.length} characters, max ${SEND_MAX_CHARS}).`;

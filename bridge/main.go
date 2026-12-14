@@ -10,6 +10,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -20,6 +23,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -31,6 +35,8 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/util/cbcutil"
+	"go.mau.fi/whatsmeow/util/hkdfutil"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -46,7 +52,7 @@ const (
 	deviceName  = "NDX Yard Bridge"
 	// Bump when the bridge's HTTP API changes. The Worker restarts a container
 	// that reports an older version so it picks up the new image.
-	bridgeVersion = 3
+	bridgeVersion = 4
 )
 
 type bridge struct {
@@ -345,6 +351,9 @@ type sendReq struct {
 	// may be empty.
 	ImageB64  string `json:"image_b64,omitempty"`
 	ImageMime string `json:"image_mime,omitempty"`
+	// Test only: upload the picture and report what each WhatsApp media server
+	// answered, but send nothing to any chat.
+	DryRun bool `json:"dry_run,omitempty"`
 }
 
 // maxSendImageBytes caps one outgoing picture.
@@ -400,14 +409,22 @@ func (b *bridge) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.DryRun && imgData == nil {
+		http.Error(w, "dry_run needs a picture", 400)
+		return
+	}
 	msg := &waE2E.Message{}
 	var sentImg *waE2E.ImageMessage
 	if imgData != nil {
-		upCtx, upCancel := context.WithTimeout(r.Context(), 60*time.Second)
-		up, err := cli.Upload(upCtx, imgData, whatsmeow.MediaImage)
+		upCtx, upCancel := context.WithTimeout(r.Context(), 90*time.Second)
+		up, report, err := uploadImage(upCtx, cli, imgData)
 		upCancel()
+		if req.DryRun {
+			writeJSON(w, map[string]any{"ok": err == nil, "dry_run": true, "report": report})
+			return
+		}
 		if err != nil {
-			http.Error(w, "image upload failed: "+err.Error(), 502)
+			http.Error(w, "image upload failed: "+report, 502)
 			return
 		}
 		sentImg = &waE2E.ImageMessage{
@@ -490,6 +507,86 @@ func (b *bridge) handleSend(w http.ResponseWriter, r *http.Request) {
 		log.Printf("buffer insert (sent): %v", err)
 	}
 	writeJSON(w, map[string]any{"ok": true, "id": resp.ID, "ts": resp.Timestamp.Unix()})
+}
+
+// uploadImage puts one picture on WhatsApp's media servers. It first uses the
+// library's upload, which only tries the first server. If that is refused (for
+// example HTTP 429), it asks WhatsApp for a fresh server list and tries each
+// server in turn. report says what each try answered.
+func uploadImage(ctx context.Context, cli *whatsmeow.Client, data []byte) (whatsmeow.UploadResponse, string, error) {
+	up, err := cli.Upload(ctx, data, whatsmeow.MediaImage)
+	if err == nil {
+		return up, "library upload ok", nil
+	}
+	report := "library upload: " + err.Error()
+
+	mc, mcErr := cli.DangerousInternals().RefreshMediaConn(ctx, true)
+	if mcErr != nil {
+		return up, report + "; server list: " + mcErr.Error(), err
+	}
+	var resp whatsmeow.UploadResponse
+	resp.FileLength = uint64(len(data))
+	resp.MediaKey = make([]byte, 32)
+	if _, rErr := rand.Read(resp.MediaKey); rErr != nil {
+		return up, report + "; " + rErr.Error(), err
+	}
+	plainHash := sha256.Sum256(data)
+	resp.FileSHA256 = plainHash[:]
+	keys := hkdfutil.SHA256(resp.MediaKey, nil, []byte(whatsmeow.MediaImage), 112)
+	iv, cipherKey, macKey := keys[:16], keys[16:48], keys[48:80]
+	ciphertext, encErr := cbcutil.Encrypt(cipherKey, iv, data)
+	if encErr != nil {
+		return up, report + "; encrypt: " + encErr.Error(), err
+	}
+	mac := hmac.New(sha256.New, macKey)
+	mac.Write(iv)
+	mac.Write(ciphertext)
+	body := append(ciphertext, mac.Sum(nil)[:10]...)
+	encHash := sha256.Sum256(body)
+	resp.FileEncSHA256 = encHash[:]
+	token := base64.URLEncoding.EncodeToString(resp.FileEncSHA256)
+	q := url.Values{"auth": []string{mc.Auth}, "token": []string{token}}
+	ua := cli.DangerousInternals().GetUserAgent()
+
+	hosts := mc.Hosts
+	if len(hosts) > 5 {
+		hosts = hosts[:5]
+	}
+	for i, h := range hosts {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return up, report + "; timed out", err
+			case <-time.After(3 * time.Second):
+			}
+		}
+		u := url.URL{Scheme: "https", Host: h.Hostname, Path: "/mms/image/" + token, RawQuery: q.Encode()}
+		hreq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+		if rErr != nil {
+			report += fmt.Sprintf("; %s: %v", h.Hostname, rErr)
+			continue
+		}
+		hreq.ContentLength = int64(len(body))
+		hreq.Header.Set("Origin", "https://web.whatsapp.com")
+		hreq.Header.Set("Referer", "https://web.whatsapp.com/")
+		if ua != "" {
+			hreq.Header.Set("User-Agent", ua)
+		}
+		hres, dErr := http.DefaultClient.Do(hreq)
+		if dErr != nil {
+			report += fmt.Sprintf("; %s: %v", h.Hostname, dErr)
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(hres.Body, 4<<10))
+		hres.Body.Close()
+		if hres.StatusCode == http.StatusOK {
+			if jErr := json.Unmarshal(raw, &resp); jErr == nil && resp.DirectPath != "" {
+				return resp, report + fmt.Sprintf("; %s: ok", h.Hostname), nil
+			}
+		}
+		report += fmt.Sprintf("; %s: HTTP %d %s (retry-after %q)", h.Hostname, hres.StatusCode, truncate(strings.TrimSpace(string(raw)), 160), hres.Header.Get("Retry-After"))
+	}
+	return up, report, err
 }
 
 // thumbnailOf makes the small blurry preview WhatsApp shows while a picture
