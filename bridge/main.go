@@ -2,17 +2,21 @@
 //
 // Links to WhatsApp as a companion device (like WhatsApp Web) and buffers every
 // GROUP message so the Cloudflare Durable Object can move it into D1.
-// It never sends read receipts or presence. It sends a message only when the
-// Worker calls POST /send (the Claude connector's send_message tool), and only
-// to groups.
+// It never sends read receipts or presence. It sends a message (text, or one
+// picture with an optional caption) only when the Worker calls POST /send (the
+// Claude connector's send_message tool), and only to groups.
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/jpeg"
+	_ "image/png"
 	"io"
 	"log"
 	"net/http"
@@ -42,7 +46,7 @@ const (
 	deviceName  = "NDX Yard Bridge"
 	// Bump when the bridge's HTTP API changes. The Worker restarts a container
 	// that reports an older version so it picks up the new image.
-	bridgeVersion = 2
+	bridgeVersion = 3
 )
 
 type bridge struct {
@@ -337,21 +341,49 @@ type sendReq struct {
 	ReplyToID     string `json:"reply_to_id,omitempty"`
 	ReplyToSender string `json:"reply_to_sender,omitempty"`
 	ReplyToText   string `json:"reply_to_text,omitempty"`
+	// Optional picture (base64 JPEG or PNG). When set, Text is its caption and
+	// may be empty.
+	ImageB64  string `json:"image_b64,omitempty"`
+	ImageMime string `json:"image_mime,omitempty"`
 }
 
-// handleSend posts one text message to a group. Groups only.
+// maxSendImageBytes caps one outgoing picture.
+const maxSendImageBytes = 5 << 20
+
+// handleSend posts one text message, or one picture with an optional caption,
+// to a group. Groups only.
 func (b *bridge) handleSend(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", 405)
 		return
 	}
 	var req sendReq
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&req); err != nil {
 		http.Error(w, "bad json: "+err.Error(), 400)
 		return
 	}
 	req.Text = strings.TrimSpace(req.Text)
-	if req.Text == "" {
+	var imgData []byte
+	var imgCfg image.Config
+	if req.ImageB64 != "" {
+		data, err := base64.StdEncoding.DecodeString(req.ImageB64)
+		if err != nil {
+			http.Error(w, "bad image: not base64", 400)
+			return
+		}
+		if len(data) > maxSendImageBytes {
+			http.Error(w, fmt.Sprintf("image is too large (%d bytes, max %d)", len(data), maxSendImageBytes), 400)
+			return
+		}
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil || (format != "jpeg" && format != "png") {
+			http.Error(w, "bad image: must be a JPEG or PNG", 400)
+			return
+		}
+		imgData, imgCfg = data, cfg
+		req.ImageMime = "image/" + format
+	}
+	if req.Text == "" && imgData == nil {
 		http.Error(w, "empty text", 400)
 		return
 	}
@@ -369,7 +401,41 @@ func (b *bridge) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msg := &waE2E.Message{}
-	if req.ReplyToID != "" {
+	var sentImg *waE2E.ImageMessage
+	if imgData != nil {
+		upCtx, upCancel := context.WithTimeout(r.Context(), 60*time.Second)
+		up, err := cli.Upload(upCtx, imgData, whatsmeow.MediaImage)
+		upCancel()
+		if err != nil {
+			http.Error(w, "image upload failed: "+err.Error(), 502)
+			return
+		}
+		sentImg = &waE2E.ImageMessage{
+			Mimetype:      proto.String(req.ImageMime),
+			URL:           proto.String(up.URL),
+			DirectPath:    proto.String(up.DirectPath),
+			MediaKey:      up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256,
+			FileSHA256:    up.FileSHA256,
+			FileLength:    proto.Uint64(up.FileLength),
+			Width:         proto.Uint32(uint32(imgCfg.Width)),
+			Height:        proto.Uint32(uint32(imgCfg.Height)),
+			JPEGThumbnail: thumbnailOf(imgData),
+		}
+		if req.Text != "" {
+			sentImg.Caption = proto.String(req.Text)
+		}
+		if req.ReplyToID != "" {
+			sentImg.ContextInfo = &waE2E.ContextInfo{
+				StanzaID:      proto.String(req.ReplyToID),
+				QuotedMessage: &waE2E.Message{Conversation: proto.String(req.ReplyToText)},
+			}
+			if req.ReplyToSender != "" {
+				sentImg.ContextInfo.Participant = proto.String(req.ReplyToSender)
+			}
+		}
+		msg.ImageMessage = sentImg
+	} else if req.ReplyToID != "" {
 		ctxInfo := &waE2E.ContextInfo{
 			StanzaID:      proto.String(req.ReplyToID),
 			QuotedMessage: &waE2E.Message{Conversation: proto.String(req.ReplyToText)},
@@ -412,11 +478,49 @@ func (b *bridge) handleSend(w http.ResponseWriter, r *http.Request) {
 		QuotedText: truncate(req.ReplyToText, 300),
 		FromMe:     true,
 	}
+	if sentImg != nil {
+		m.Text, m.Kind = withLabel("[photo]", req.Text), "image"
+		if raw, err := proto.Marshal(sentImg); err == nil {
+			m.Media = base64.StdEncoding.EncodeToString(raw)
+			m.MediaType = req.ImageMime
+		}
+	}
 	payload, _ := json.Marshal(m)
 	if _, err := b.buf.Exec(`INSERT OR IGNORE INTO buf (msg_id, payload) VALUES (?, ?)`, m.ID, string(payload)); err != nil {
 		log.Printf("buffer insert (sent): %v", err)
 	}
 	writeJSON(w, map[string]any{"ok": true, "id": resp.ID, "ts": resp.Timestamp.Unix()})
+}
+
+// thumbnailOf makes the small blurry preview WhatsApp shows while a picture
+// loads. Returns nil if the picture can't be decoded (the send still works).
+func thumbnailOf(data []byte) []byte {
+	src, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil
+	}
+	sb := src.Bounds()
+	if sb.Dx() <= 0 || sb.Dy() <= 0 {
+		return nil
+	}
+	const maxSide = 96
+	w, h := maxSide, maxSide
+	if sb.Dx() >= sb.Dy() {
+		h = max(1, sb.Dy()*maxSide/sb.Dx())
+	} else {
+		w = max(1, sb.Dx()*maxSide/sb.Dy())
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			dst.Set(x, y, src.At(sb.Min.X+x*sb.Dx()/w, sb.Min.Y+y*sb.Dy()/h))
+		}
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 60}); err != nil {
+		return nil
+	}
+	return out.Bytes()
 }
 
 // handleMedia downloads and decrypts one photo. POST body: {"media": "<base64 ImageMessage>"}.

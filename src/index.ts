@@ -32,7 +32,7 @@ const MAX_IMAGE_BYTES = 4_500_000;
 // One-time photo catch-up for messages stored before photo saving existed.
 const BACKFILL_VERSION = 2; // 1 ran against the old bridge and did nothing
 // The bridge image this Worker expects (bridge/main.go bridgeVersion).
-const BRIDGE_VERSION = 2;
+const BRIDGE_VERSION = 3;
 const RESTART_COOLDOWN_MS = 30 * 60_000;
 const BACKFILL_DAYS = 14;
 const BACKFILL_COUNT = 100;
@@ -40,6 +40,8 @@ const BACKFILL_COUNT = 100;
 const SEND_MAX_PER_HOUR = 20;
 const SEND_MIN_GAP_MS = 5_000;
 const SEND_MAX_CHARS = 2_000;
+const SEND_MAX_IMAGE_BYTES = 4_000_000; // one outgoing picture
+const SEND_IMAGE_VERSION = 3; // first bridge version that can send a picture
 
 const SCHEMA = [
 	`CREATE TABLE IF NOT EXISTS messages (
@@ -98,7 +100,7 @@ type BufferedMsg = {
 	media_type?: string;
 };
 
-type SendArgs = { group?: string; text?: string; reply_to?: string };
+type SendArgs = { group?: string; text?: string; reply_to?: string; image_base64?: string };
 
 // ───────────────────────── Bridge Durable Object ─────────────────────────
 
@@ -205,14 +207,26 @@ export class Bridge extends DurableObject<Env> {
 		return { data: toBase64(bytes), type, bytes: bytes.byteLength };
 	}
 
-	/** Sends one text message to one group, with rate limits. */
-	async send(chatJid: string, text: string, reply?: { id: string; sender: string; text: string }): Promise<{ id: string; ts: number }> {
+	/** Sends one text message, or one picture with the text as its caption, to one group, with rate limits. */
+	async send(
+		chatJid: string,
+		text: string,
+		reply?: { id: string; sender: string; text: string },
+		imageB64?: string,
+	): Promise<{ id: string; ts: number }> {
 		const now = Date.now();
 		const log = ((await this.ctx.storage.get<number[]>("sendLog")) ?? []).filter((t) => now - t < 3600_000);
 		if (log.length >= SEND_MAX_PER_HOUR) throw new Error(`Send limit reached (${SEND_MAX_PER_HOUR} per hour). Try again later.`);
 		const lastSend = log.length ? log[log.length - 1] : 0;
 		if (now - lastSend < SEND_MIN_GAP_MS) await sleep(SEND_MIN_GAP_MS - (now - lastSend));
 		await this.ensureRunning();
+		if (imageB64) {
+			// An older bridge would drop the picture and post only the caption.
+			const status = await this.call<BridgeStatus>("/status");
+			if ((status.version ?? 1) < SEND_IMAGE_VERSION) {
+				throw new Error("The WhatsApp link is still updating and can't send pictures yet. Try again in a few minutes.");
+			}
+		}
 		const res = await this.call<{ ok: boolean; id: string; ts: number }>("/send", {
 			method: "POST",
 			headers: { "content-type": "application/json" },
@@ -222,6 +236,7 @@ export class Bridge extends DurableObject<Env> {
 				reply_to_id: reply?.id,
 				reply_to_sender: reply?.sender,
 				reply_to_text: reply?.text,
+				image_b64: imageB64,
 			}),
 		});
 		log.push(Date.now());
@@ -574,15 +589,16 @@ const TOOLS = [
 	{
 		name: "send_message",
 		description:
-			"Send a text message to ONE WhatsApp group as Kaden. Only send text Kaden has seen and approved word for word in this conversation. Groups only. To reply to a specific message, pass its id from get_messages/search_messages as reply_to. Limited to 20 sends per hour.",
+			"Send a text message, or one picture with an optional caption, to ONE WhatsApp group as Kaden. Only send text and pictures Kaden has seen and approved in this conversation. Groups only. To send a picture, pass it as image_base64; text is then its caption and may be left out. To reply to a specific message, pass its id from get_messages/search_messages as reply_to. Limited to 20 sends per hour.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				group: { type: "string", description: "Group name (must match one group; partial OK if unique) or group JID." },
-				text: { type: "string", description: "The exact message to send. Max 2,000 characters." },
+				text: { type: "string", description: "The exact message to send, or the caption when a picture is sent. Max 2,000 characters. Required unless image_base64 is given." },
 				reply_to: { type: "string", description: "Optional: id of the message to quote-reply to (shown after #)." },
+				image_base64: { type: "string", description: "Optional: one JPEG or PNG picture to send, base64 encoded (a data: URL is accepted). Max 4 MB." },
 			},
-			required: ["group", "text"],
+			required: ["group"],
 		},
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
 	},
@@ -633,7 +649,7 @@ async function handleRpc(msg: RpcReq, env: Env, bridge: DurableObjectStub<Bridge
 				capabilities: { tools: {} },
 				serverInfo: { name: "ndx-whatsapp-yard", version: "1.1.0" },
 				instructions:
-					"Access to NDX's WhatsApp group chats (parts orders, ETAs, shop projects). Times are Pacific, 12-hour. Each message line ends in #<id>; photos are marked (photo) and can be viewed with get_media. send_message posts as Kaden: show him the exact text and group first and send only after he approves it.",
+					"Access to NDX's WhatsApp group chats (parts orders, ETAs, shop projects). Times are Pacific, 12-hour. Each message line ends in #<id>; photos are marked (photo) and can be viewed with get_media. send_message posts text or a picture as Kaden: show him the exact text or picture and the group first and send only after he approves it.",
 			});
 		case "ping":
 			return reply({});
@@ -671,7 +687,14 @@ async function callTool(name: string, args: any, env: Env, bridge: DurableObject
 		case "send_message": {
 			const a = args as SendArgs;
 			const text = String(a.text ?? "").trim();
-			if (!text) return "Nothing to send: text is empty.";
+			let image: string | undefined;
+			if (a.image_base64 != null && String(a.image_base64).trim() !== "") {
+				image = String(a.image_base64).trim().replace(/^data:image\/(?:jpeg|png);base64,/i, "").replace(/\s+/g, "");
+				if (!/^[A-Za-z0-9+/]+={0,2}$/.test(image)) return "Picture not sent: image_base64 is not base64 JPEG or PNG data.";
+				const bytes = Math.floor((image.length * 3) / 4);
+				if (bytes > SEND_MAX_IMAGE_BYTES) return `Picture is too large (${bytes} bytes, max ${SEND_MAX_IMAGE_BYTES}).`;
+			}
+			if (!text && !image) return "Nothing to send: text is empty.";
 			if (text.length > SEND_MAX_CHARS) return `Message is too long (${text.length} characters, max ${SEND_MAX_CHARS}).`;
 			const group = await resolveOneGroup(db, a.group);
 			let reply: { id: string; sender: string; text: string } | undefined;
@@ -680,8 +703,8 @@ async function callTool(name: string, args: any, env: Env, bridge: DurableObject
 				if (q.chat_jid !== group.jid) return `Message #${a.reply_to} is in ${q.gname}, not ${group.name}.`;
 				reply = { id: q.id.slice(q.chat_jid.length + 1), sender: q.sender_jid ?? "", text: q.text ?? "" };
 			}
-			const sent = await bridge.send(group.jid, text, reply);
-			return `Sent to ${group.name} at ${fmtTime(sent.ts)}${reply ? " (as a reply)" : ""}. #${sent.id}`;
+			const sent = await bridge.send(group.jid, text, reply, image);
+			return `Sent ${image ? "picture " : ""}to ${group.name} at ${fmtTime(sent.ts)}${reply ? " (as a reply)" : ""}. #${sent.id}`;
 		}
 
 		case "bridge_status":
