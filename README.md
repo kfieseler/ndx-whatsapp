@@ -2,7 +2,7 @@
 
 Sync of NDX's WhatsApp **group** chats (parts orders, ETAs, shop projects) into Cloudflare D1, plus a Claude connector so any Claude chat or scheduled task can read them.
 
-- **Bridge** (`bridge/`): Go + [whatsmeow](https://github.com/tulir/whatsmeow). It links to WhatsApp as a companion device, like WhatsApp Web, under the name **NDX Yard Bridge**. It stores group messages only, skips one-on-one chats, and never sends read receipts or presence. It sends a message only when the connector's `send_message` tool asks it to, and only to groups.
+- **Bridge** (`bridge/`): Go + [whatsmeow](https://github.com/tulir/whatsmeow). It links to WhatsApp as a companion device, like WhatsApp Web, under the name **NDX Yard Bridge**. It stores group messages only, skips one-on-one chats, and never sends read receipts or presence. It sends a message (text, or one picture with an optional caption) only when the connector's `send_message` tool asks it to, and only to groups.
 - **Worker** (`src/index.ts`): runs the bridge in one always-on Cloudflare Container. Every minute it moves new messages into D1, and every 10 minutes it backs the WhatsApp login up to R2, so restarts and deploys don't need a new QR scan.
 
 Cloudflare resources (already created): D1 `ndx-whatsapp`, R2 `ndx-whatsapp-blobs`. Containers need the Workers Paid plan.
@@ -18,7 +18,7 @@ Cloudflare resources (already created): D1 `ndx-whatsapp`, R2 `ndx-whatsapp-blob
 
 | Tool | Use |
 |---|---|
-| `send_message` | Send a text to one group as Kaden, optionally as a quote-reply. Groups only, max 20 per hour, 5 seconds apart |
+| `send_message` | Send a text, or one JPEG/PNG picture (`image_base64`, max 4 MB) with an optional caption, to one group as Kaden, optionally as a quote-reply. Groups only, max 20 per hour, 5 seconds apart |
 | `get_media` | Show the photo on a message (lines marked `(photo)`) |
 | `get_messages` | Messages from one group (partial name OK) or all groups for the last N hours |
 | `search_messages` | Find a part number, machine, vendor, "ETA", etc. |
